@@ -1,0 +1,131 @@
+rules_version = '2';
+
+// Deploy with: firebase deploy --only firestore:rules
+//
+// These rules enforce server-side authorization for MediFlow's Firestore data.
+// The app uses Firebase Custom Claims for staff roles (doctor / reception /
+// admin). Self-registered users default to role == "patient" and may NEVER
+// elevate themselves; staff claims must be set via the Firebase Admin SDK.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function hasRole(role) {
+      return isSignedIn() && request.auth.token.role == role;
+    }
+
+    function hasAnyRole(roles) {
+      return isSignedIn() && (request.auth.token.role in roles);
+    }
+
+    function isStaff() {
+      return hasAnyRole(['doctor', 'reception', 'admin']);
+    }
+
+    // ---- users ----
+    // Self read/write of own profile. Self-writes are forced to role == 'patient'.
+    // Only admins can promote a user to doctor / reception / admin.
+    match /users/{uid} {
+      allow read: if isSignedIn() && (request.auth.uid == uid || isStaff());
+
+      allow create: if isSignedIn()
+        && request.auth.uid == uid
+        && request.resource.data.role == 'patient';
+
+      allow update: if isSignedIn() && (
+        (request.auth.uid == uid && request.resource.data.role == 'patient')
+        || hasRole('admin')
+      );
+
+      allow delete: if hasRole('admin');
+    }
+
+    // ---- reports (medical PHI) ----
+    match /reports/{docId} {
+      allow read: if isSignedIn() && (
+        request.auth.uid == resource.data.uid
+        || hasAnyRole(['doctor', 'admin'])
+      );
+      allow create: if isSignedIn()
+        && request.resource.data.uid == request.auth.uid;
+      allow update, delete: if isSignedIn() && (
+        request.auth.uid == resource.data.uid
+        || hasRole('admin')
+      );
+    }
+
+    // ---- queue ----
+    // Patient PII — staff-only.
+    match /queue/{docId} {
+      allow read, write: if isStaff();
+    }
+
+    // ---- appointments ----
+    // Patients may create/read their own appointments; staff have full access.
+    match /appointments/{docId} {
+      allow read: if isSignedIn() && (
+        request.auth.uid == resource.data.patientUid
+        || isStaff()
+      );
+      allow create: if isSignedIn()
+        && request.resource.data.patientUid == request.auth.uid
+        && request.resource.data.phone is string
+        && request.resource.data.phone.size() <= 20;
+      allow update, delete: if isStaff();
+    }
+
+    // ---- notifications ----
+    // Each user can read/manage their own notifications. Authenticated users
+    // (and the app) may create notifications targeted to themselves; staff may
+    // create notifications for any user (e.g. reception confirming an appt).
+    match /notifications/{docId} {
+      allow read: if isSignedIn() && (
+        request.auth.uid == resource.data.userId || isStaff()
+      );
+      allow create: if isSignedIn() && (
+        request.resource.data.userId == request.auth.uid || isStaff()
+      );
+      allow update: if isSignedIn() && (
+        request.auth.uid == resource.data.userId || isStaff()
+      );
+      allow delete: if isSignedIn() && (
+        request.auth.uid == resource.data.userId || hasRole('admin')
+      );
+    }
+
+    // ---- emergency_requests ----
+    // Audit log of SOS / emergency calls. Patients can create + read their own.
+    match /emergency_requests/{docId} {
+      allow read: if isSignedIn() && (
+        request.auth.uid == resource.data.userId || isStaff()
+      );
+      allow create: if isSignedIn()
+        && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if hasRole('admin');
+    }
+
+    // ---- prescriptions ----
+    // Patients own their prescriptions; clinical staff have read access.
+    match /prescriptions/{docId} {
+      allow read: if isSignedIn() && (
+        request.auth.uid == resource.data.userId
+        || hasAnyRole(['doctor', 'admin'])
+      );
+      allow create: if isSignedIn()
+        && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isSignedIn() && (
+        request.auth.uid == resource.data.userId || hasRole('admin')
+      );
+    }
+
+
+    // Default deny.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

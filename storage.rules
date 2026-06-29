@@ -1,0 +1,36 @@
+rules_version = '2';
+
+// Deploy with: firebase deploy --only storage
+//
+// Medical report files are organized as reports/{uid}/{filename}.
+// Only the owning patient or clinical staff may read; only the owning patient
+// may upload. The bucket must remain private (no public read).
+
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function hasAnyRole(roles) {
+      return isSignedIn() && (request.auth.token.role in roles);
+    }
+
+    match /reports/{uid}/{allPaths=**} {
+      allow read: if isSignedIn() && (
+        request.auth.uid == uid
+        || hasAnyRole(['doctor', 'admin'])
+      );
+      allow write: if isSignedIn()
+        && request.auth.uid == uid
+        && request.resource.size < 25 * 1024 * 1024
+        && request.resource.contentType.matches('application/pdf|image/.*');
+    }
+
+    // Default deny.
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
